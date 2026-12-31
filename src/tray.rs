@@ -4,6 +4,7 @@
 use crate::{
     app::{self, DONE, KEYS, REST, SOON, THUMB},
     hook::RECORDED,
+    updates,
 };
 use std::cell::Cell;
 use windows::{
@@ -20,6 +21,7 @@ const OPEN: usize = 1;
 const TAKE: usize = 2;
 const FOLDER: usize = 3;
 const EXIT: usize = 4;
+const UPDATE: usize = 5;
 
 thread_local! {
     /// Windows sends this when Explorer started again and the tray is empty.
@@ -29,6 +31,8 @@ thread_local! {
 pub struct Tray {
     window: HWND,
     icon: HICON,
+    /// The message that's shown now asks if you want an update.
+    is_asking: Cell<bool>,
 }
 
 impl Tray {
@@ -48,7 +52,7 @@ impl Tray {
             let size = GetSystemMetrics(SM_CXSMICON);
             let icon = LoadImageW(Some(module), PCWSTR(1 as _), IMAGE_ICON, size, size, LR_DEFAULTCOLOR).map(|i| HICON(i.0)).unwrap_or_default();
             use_dark_menus();
-            let tray = Self { window, icon };
+            let tray = Self { window, icon, is_asking: Cell::new(false) };
             tray.add();
             Ok(tray)
         }
@@ -74,7 +78,19 @@ impl Tray {
         unsafe { _ = Shell_NotifyIconW(NIM_DELETE, &self.about()) };
     }
 
+    pub fn say(&self, title: &str, words: &str) {
+        let (title, words) = (HSTRING::from(title), HSTRING::from(words));
+        self.tip(PCWSTR(title.as_ptr()), PCWSTR(words.as_ptr()));
+    }
+
+    /// The same, but clicking it starts the update.
+    pub fn ask(&self, title: &str, words: &str) {
+        self.say(title, words);
+        self.is_asking.set(true);
+    }
+
     pub fn tip(&self, title: PCWSTR, words: PCWSTR) {
+        self.is_asking.set(false);
         let mut icon = self.about();
         icon.uFlags = NIF_INFO;
         fill(&mut icon.szInfoTitle, title);
@@ -85,6 +101,10 @@ impl Tray {
     fn show_menu(&self) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
+            let app = app::current();
+            if let Some(version) = app.as_ref().and_then(|app| app.updater.offer()) {
+                let _ = AppendMenuW(menu, MF_STRING, UPDATE, &HSTRING::from(format!("Update to {version}")));
+            }
             let _ = AppendMenuW(menu, MF_STRING, OPEN, w!("Open Glowcrop"));
             let _ = AppendMenuW(menu, MF_STRING, TAKE, w!("New screenshot"));
             let _ = AppendMenuW(menu, MF_STRING, FOLDER, w!("Open my screenshots"));
@@ -96,9 +116,10 @@ impl Tray {
             let _ = SetForegroundWindow(self.window); // or the menu stays open when you click somewhere else
             let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, at.x, at.y, None, self.window, None);
             let _ = DestroyMenu(menu);
-            let Some(app) = app::current() else { return };
+            let Some(app) = app else { return };
             match picked.0 as usize {
                 OPEN => app.open(),
+                UPDATE => app.updater.get(true),
                 TAKE => app.new_screenshot(),
                 FOLDER => app.open_folder(),
                 EXIT => app.quit(),
@@ -138,6 +159,11 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
     if let Some(app) = app::current() {
         match message {
             CLICKED if l.0 as u32 == WM_LBUTTONUP => app.open(),
+            CLICKED if l.0 as u32 == NIN_BALLOONUSERCLICK => {
+                if app.tray().is_asking.take() {
+                    app.updater.get(true);
+                }
+            }
             CLICKED if l.0 as u32 == WM_RBUTTONUP => app.tray().show_menu(),
             WM_HOTKEY => app.shortcut_pressed(w.0 as i32),
             WM_TIMER if w.0 == SOON => app.time_is_up(),
@@ -146,6 +172,8 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
             RECORDED => app.main().press(w.0 as u16, l.0 as u8),
             DONE => app.hear_results(),
             THUMB => app.main().tell(THUMB, 0, 0),
+            WM_TIMER if w.0 == updates::TIMER => app.updater.look(&app),
+            updates::NEWS => app.updater.hear(&app),
             WM_ENDSESSION if w.0 != 0 => app.quit(), // Windows is shutting down
             _ if message == NEW_TASKBAR.get() => app.tray().add(),
             _ => {}

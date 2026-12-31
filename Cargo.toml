@@ -1,6 +1,6 @@
 [package]
 name = "glowcrop"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Take screenshots and draw on them"
@@ -35,7 +35,8 @@ features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
-    "Win32_Security",
+    "Win32_Networking_WinHttp",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",

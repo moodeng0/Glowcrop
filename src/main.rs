@@ -11,6 +11,7 @@ mod shortcut;
 mod system;
 mod tray;
 mod ui;
+mod updates;
 mod views;
 
 fn main() {

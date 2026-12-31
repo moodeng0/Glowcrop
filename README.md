@@ -73,7 +73,9 @@ Glowcrop is new and has only been tested on one PC so far. If something acts up,
 
 ## Privacy
 
-Glowcrop never goes online. Your screenshots stay on your PC, in `Pictures\Glowcrop` unless you pick another folder. If you don't want it to save the ones you copy, turn off **Save the ones I copy too**.
+Glowcrop goes online for one thing: once an hour it asks GitHub if there's a newer version, and it downloads that if you say yes or picked **Automatic**. The question says nothing about you or your PC, but like any website, GitHub can see your IP address. You can switch it off in the settings, under **New versions**.
+
+Your screenshots stay on your PC, in `Pictures\Glowcrop` unless you pick another folder. If you don't want it to save the ones you copy, turn off **Save the ones I copy too**.
 
 If you pick a shortcut that Windows or another app already uses, Glowcrop has to check every key you press to catch it. It only compares them with your shortcut. Nothing is kept or sent. With a free shortcut it only does this for a moment, while you're picking new keys in its window. The code is in [src/hook.rs](src/hook.rs).
 

@@ -5,6 +5,7 @@ use crate::{
     app::{Shared, Wish},
     settings::{Settings, set_starts_with_windows, starts_with_windows},
     ui::{Event, Key, Ui, paint::*, widgets::*, window::View},
+    updates::Updates,
 };
 
 pub struct OptionsView {
@@ -15,7 +16,7 @@ pub struct OptionsView {
 }
 
 impl OptionsView {
-    pub const HEIGHT: f32 = 384.0;
+    pub const HEIGHT: f32 = 430.0;
 
     pub fn new(settings: Shared<Settings>) -> Self {
         Self { settings, starts: starts_with_windows(), must_save: false }
@@ -68,6 +69,13 @@ impl View for OptionsView {
         });
         y += 36.0;
         is_changed |= ui.check("Ambient light behind the window", SECOND, y, &mut settings.ambient_glow);
+
+        y += 34.0;
+        label(ui, "New versions", y + 6.0);
+        if let Some(i) = ui.choices("New versions", rect(SECOND, y, wide, 32.0), &Updates::NAMES, settings.updates.place()) {
+            settings.updates = Updates::ALL[i];
+            is_changed = true;
+        }
 
         // Buttons
         let y = ui.height - 22.0 - 32.0;

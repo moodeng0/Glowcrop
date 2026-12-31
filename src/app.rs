@@ -8,6 +8,7 @@ use crate::{
     shortcut::Shortcut,
     system,
     tray::Tray,
+    updates::Updater,
     ui::{
         paint::{Gpu, Pixels},
         window::{Kind, Place, Window},
@@ -110,6 +111,7 @@ pub struct App {
     message: RefCell<Option<Rc<Window>>>,
     outbox: Shared<Option<Job>>,
     tray: Tray,
+    pub updater: Updater,
     sender: Sender<Done>,
     results: Receiver<Done>,
     workers: RefCell<Vec<JoinHandle<()>>>,
@@ -156,6 +158,10 @@ fn run_setup(is_removing: bool) {
 }
 
 fn run_app(words: &[String]) {
+    let has = |word: &str| words.iter().any(|w| w == word);
+    if has(setup::UPDATED) && !setup::take_over() {
+        return; // the old one is still there, and carries on
+    }
     let Some(open) = Signal::listen(setup::OPEN_SIGNAL) else { return };
     let Some(close) = Signal::listen(setup::CLOSE_SIGNAL) else { return };
     setup::clear_leftovers();
@@ -169,7 +175,7 @@ fn run_app(words: &[String]) {
     let view = MainView::new(settings.clone(), failed.clone(), thumbs, to_view.clone());
     let Ok(main) = Window::open(kind, Box::new(view)) else { return complain() };
 
-    let starts_hidden = words.iter().any(|word| word == STARTED_BY_WINDOWS) && settings.borrow().start_hidden;
+    let starts_hidden = has(setup::HIDDEN) || has(STARTED_BY_WINDOWS) && settings.borrow().start_hidden;
     let (sender, results) = channel();
     let app = Rc::new(App {
         settings,
@@ -179,6 +185,7 @@ fn run_app(words: &[String]) {
         overlay: RefCell::default(),
         message: RefCell::default(),
         outbox: Rc::default(),
+        updater: Updater::start(tray.window()),
         tray,
         sender,
         results,
@@ -195,6 +202,9 @@ fn run_app(words: &[String]) {
     app.listen();
     if !starts_hidden {
         app.open();
+    }
+    if has(setup::UPDATED) {
+        app.tray.say(concat!("Glowcrop is now ", env!("CARGO_PKG_VERSION")), "Your settings are the same as before.");
     }
     wait_for_messages(&[(&close, &|| app.quit()), (&open, &|| app.open())]);
     APP.with(|current| current.borrow_mut().take());
@@ -217,6 +227,19 @@ impl App {
         if !self.is_quitting.get() && self.overlay.borrow().is_none() {
             self.main.show();
         }
+    }
+
+    pub fn settings(&self) -> &Shared<Settings> {
+        &self.settings
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.main.is_visible()
+    }
+
+    /// An automatic update waits until you're done.
+    pub fn is_in_use(&self) -> bool {
+        self.is_open() || self.overlay.borrow().is_some() || self.returns.get() || self.is_recording.get()
     }
 
     pub fn tray(&self) -> &Tray {

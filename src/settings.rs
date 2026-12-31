@@ -4,6 +4,7 @@ use crate::{
     shortcut::Shortcut,
     system::{self, Folder, Value},
     ui::paint::{Color, rgb},
+    updates::Updates,
 };
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
@@ -36,6 +37,9 @@ pub struct Settings {
     pub transparency: f64,
     pub ambient_glow: bool,
     pub has_shown_tray_tip: bool,
+    pub updates: Updates,
+    /// The new version you already got a message about
+    pub told_about: String,
 
     pub mode: Mode,
     /// Seconds to wait after you click "New screenshot"
@@ -63,6 +67,8 @@ impl Default for Settings {
             transparency: 50.0,
             ambient_glow: true,
             has_shown_tray_tip: false,
+            updates: Updates::Ask,
+            told_about: String::new(),
             mode: Mode::Area,
             delay: 0,
             shortcut: Shortcut::PRINT_SCREEN,
@@ -112,6 +118,7 @@ impl Settings {
         self.use_glass = fresh.use_glass;
         self.transparency = fresh.transparency;
         self.ambient_glow = fresh.ambient_glow;
+        self.updates = fresh.updates;
     }
 
     // ---- Saving and loading ----
