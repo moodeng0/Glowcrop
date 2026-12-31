@@ -504,7 +504,7 @@ impl OverlayView {
         Self::in_pixels(paint, || paint.picture(picture, whole, 1.0));
 
         let is_new = matches!(self.drag, Some(Drag::New { .. })) && !self.area_is_empty();
-        let dark = ui.glide(id("dark"), if self.is_editing || is_new { 0.55 } else { 0.4 }, 16.0);
+        let dark = ui.glide(id("dark"), if self.is_editing || is_new { 0.55 } else { 0.4 }, 16.0) * ui.appear(id("getting dark"), 16.0);
         let shows_area = self.is_editing || is_new;
         if shows_area && self.path.is_empty() {
             Self::in_pixels(paint, || paint.inside(self.area, 0.0, 1.0, || self.draw_marks(ui)));
@@ -519,22 +519,24 @@ impl OverlayView {
                 });
                 paint.stroke(&self.path, 2.0 * scale, false, true, Ink::corner_to_corner(self.area, &ACCENT));
             });
-        } else if matches!(self.mode, Mode::Window | Mode::Screen) && self.drag_allows_hover(ui) {
-            let under = if self.mode == Mode::Window { self.shot.window_at(at) } else { self.shot.monitor_at(at).area };
+        } else if self.drag_allows_hover(ui) && (matches!(self.mode, Mode::Window | Mode::Screen) || self.mode == Mode::Area && self.drag.is_none()) {
+            // Shows what a click would pick
+            let under = if self.mode == Mode::Screen { self.shot.monitor_at(at).area } else { self.shot.window_at(at) };
             let mut glide = |name: &str, to: f32| ui.glide(id(name), to, 26.0).round();
             let (x, y) = (glide("left", under.x), glide("top", under.y));
             let under = rect(x, y, glide("right", under.right()) - x, glide("bottom", under.bottom()) - y);
             self.darken_around(paint, under, dark);
             let area = self.design(under, scale);
-            paint.glow(area, 2.0, 16.0, &ACCENT, 0.4);
-            paint.outline(area, 2.0, 3.0, Ink::corner_to_corner(area, &ACCENT));
+            if self.mode == Mode::Area {
+                // Only a hint, because most of the time you'll drag.
+                paint.fill(area, 0.0, black(dark * 0.55));
+                paint.outline(area, 2.0, 1.5, white(0.5));
+            } else {
+                paint.glow(area, 2.0, 16.0, &ACCENT, 0.4);
+                paint.outline(area, 2.0, 3.0, Ink::corner_to_corner(area, &ACCENT));
+            }
         } else {
             paint.fill(rect(0.0, 0.0, ui.width, ui.height), 0.0, black(dark));
-            if self.mode == Mode::Area && self.drag.is_none() && self.drag_allows_hover(ui) {
-                // Shows which window a click would pick
-                let area = self.design(self.shot.window_at(at), scale);
-                paint.outline(area, 2.0, 1.5, white(0.45));
-            }
             if self.path.len() > 1 {
                 Self::in_pixels(paint, || paint.stroke(&self.path, 2.5 * scale, false, false, Ink::corner_to_corner(whole, &ACCENT)));
             }
@@ -583,7 +585,7 @@ impl OverlayView {
             let room = 6.0 * paint.scale;
             let wide = wide.max(font.size * 2.0);
             paint.outline(rect(x - room, y - room / 2.0, wide + 2.0 * room, tall + room), 6.0 * paint.scale, paint.scale, white(0.55));
-            if self.time % 1.06 < 0.53 {
+            if self.time % (2.0 * BLINK) < BLINK {
                 paint.fill(rect(x + last + paint.scale, y + line * (lines - 1.0) + line * 0.12, 2.0 * paint.scale, line * 0.76), 0.0, words.color);
             }
         }
@@ -661,12 +663,11 @@ impl OverlayView {
 
     // ---- The bars ----
 
-    fn place_bars(&self, ui: &Ui) -> Bars {
+    fn place_bars(&self, scale: f32) -> Bars {
         let mut bars = Bars::default();
         if self.drag.as_ref().is_some_and(|drag| !matches!(drag, Drag::Words)) {
             return bars;
         }
-        let scale = ui.paint.scale;
         if !self.is_editing {
             let screen = self.design(self.shot.monitors[self.shot.current].area, scale);
             let wide = 4.0 * MODE + SPLIT + CELL + 2.0 * PAD;
@@ -706,23 +707,20 @@ impl OverlayView {
             if actions.y - 8.0 - tall >= room.y {
                 tools.y = (actions.y - 8.0 - tall).round();
             } else {
-                tools.x = keep(actions.x - 8.0 - BAR, room.x, room.right() - BAR);
+                let left = actions.x - 8.0 - BAR;
+                tools.x = if left >= room.x { left } else { keep(actions.right() + 8.0, room.x, room.right() - BAR) };
             }
         }
         (bars.actions, bars.tools) = (Some(actions), Some(tools));
 
         if self.shows_colors {
             let (w, h) = COLORS;
-            let x = if tools.x - 8.0 - w >= room.x { tools.x - 8.0 - w } else { tools.right() + 8.0 };
-            let mut colors = rect(x, keep(self.color_cell(tools).middle() - h / 2.0, room.y, room.bottom() - h), w, h);
-            if touches(&colors, &actions) {
-                if actions.y - 8.0 - h >= room.y {
-                    colors.y = (actions.y - 8.0 - h).round();
-                } else {
-                    colors.x = keep(actions.x - 8.0 - w, room.x, room.right() - w);
-                }
-            }
-            bars.colors = Some(colors);
+            // Next to the button if that's free, and otherwise the first place where it covers nothing
+            let middle = keep(self.color_cell(tools).middle() - h / 2.0, room.y, room.bottom() - h);
+            let columns = [tools.x - 8.0 - w, tools.right() + 8.0, actions.x - 8.0 - w, actions.right() + 8.0];
+            let spots = columns.into_iter().flat_map(|x| [middle, actions.y - 8.0 - h, actions.bottom() + 8.0].map(|y| rect(x.round(), y.round(), w, h)));
+            let is_free = |spot: &Rect| spot.overlap(&room) == *spot && !touches(spot, &tools) && !touches(spot, &actions);
+            bars.colors = spots.clone().find(is_free).or(Some(rect(keep(columns[0], room.x, room.right() - w), middle, w, h)));
         }
         bars
     }
@@ -731,25 +729,35 @@ impl OverlayView {
         rect(tools.x + PAD, tools.y + PAD + 9.0 * CELL + SPLIT, CELL, CELL)
     }
 
-    /// Blurred glass, made from the frozen screen behind it.
+    /// Blurred glass with a shadow, made from the frozen screen behind it. It's drawn once for every place.
     fn glass(&self, ui: &Ui, picture: &Picture, area: Rect) {
-        let paint = ui.paint;
-        let real = rect(area.x * paint.scale, area.y * paint.scale, area.w * paint.scale, area.h * paint.scale);
-        let name = ("glass", real.x as i32, real.y as i32, real.w as i32, real.h as i32);
-        // Something this blurry looks the same at a quarter of the size.
-        let (w, h) = ((real.w / 4.0).ceil(), (real.h / 4.0).ceil());
-        let back = paint.keep(name, || {
-            let small = paint.make(w as u32, h as u32, |on| on.part(picture, real, rect(0.0, 0.0, w, h), true))?;
-            paint.make(w as u32, h as u32, |on| on.blurred(&small, 5.0))
+        /// For the shadow
+        const ROOM: f32 = 14.0;
+        let (paint, scale) = (ui.paint, ui.paint.scale);
+        let real = rect(area.x * scale, area.y * scale, area.w * scale, area.h * scale);
+        // On whole pixels, or it would get blurry when it's copied to the screen.
+        let (x, y) = ((real.x - ROOM * scale).floor(), (real.y - ROOM * scale).floor());
+        let (w, h) = ((real.w + 2.0 * ROOM * scale).ceil() + 1.0, (real.h + 2.0 * ROOM * scale).ceil() + 1.0);
+        let all = paint.keep(("glass", x as i32, y as i32, w as i32, h as i32), || {
+            // Something this blurry looks the same at a quarter of the size.
+            let (wide, tall) = ((real.w / 4.0).ceil(), (real.h / 4.0).ceil());
+            let small = paint.make(wide as u32, tall as u32, |on| on.part(picture, real, rect(0.0, 0.0, wide, tall), true))?;
+            let back = paint.make(wide as u32, tall as u32, |on| on.blurred(&small, 5.0))?;
+            paint.make(w as u32, h as u32, |on| {
+                on.moved(Matrix3x2 { m11: scale, m12: 0.0, m21: 0.0, m22: scale, m31: -x, m32: -y }, || {
+                    on.shadow(area, 12.0);
+                    on.inside(area, 12.0, 1.0, || {
+                        on.picture(&back, area, 1.0);
+                        on.fill(area, 0.0, DARK.with(0.82));
+                    });
+                    // A bit more light from above
+                    on.outline(area, 12.0, 1.0, Ink::down(area, &[(0.0, white(0.26)), (0.5, white(0.12)), (1.0, white(0.12))]));
+                });
+            })
         });
-        paint.shadow(area, 12.0);
-        paint.inside(area, 12.0, 1.0, || {
-            if let Some(back) = &back {
-                paint.picture(back, area, 1.0);
-            }
-            paint.fill(area, 0.0, DARK.with(0.82));
-        });
-        paint.outline(area, 12.0, 1.0, white(0.16));
+        if let Some(all) = all {
+            paint.picture(&all, rect(x / scale, y / scale, w / scale, h / scale), 1.0);
+        }
     }
 
     /// A square button with a little drawing on it.
@@ -762,9 +770,8 @@ impl OverlayView {
         ui.describe(me, Role::Button, name, area, String::new(), is_on);
         let place = area.inset(1.5);
         let on = ui.glide(me ^ 2, is_on as u8 as f32, 24.0);
-        if touch.is_over && !is_on {
-            ui.paint.fill(place, 8.0, CONTROL_OVER);
-        }
+        let over = ui.glide(me ^ 4, (touch.is_over && !is_on) as u8 as f32, 28.0);
+        ui.paint.fill(place, 8.0, CONTROL_OVER.with(CONTROL_OVER.a * over));
         if on > 0.0 {
             ui.paint.fill(place, 8.0, Ink::corner_to_corner(place, &ACCENT.map(|(at, c)| (at, c.with(on)))));
         }
@@ -786,9 +793,8 @@ impl OverlayView {
             ui.describe(me, Role::Choice, name, area, String::new(), self.mode == mode);
             let is_on = ui.glide(me ^ 2, (self.mode == mode) as u8 as f32, 24.0);
             let place = area.inset(1.5);
-            if touch.is_over && self.mode != mode {
-                ui.paint.fill(place, 8.0, CONTROL_OVER);
-            }
+            let over = ui.glide(me ^ 4, (touch.is_over && self.mode != mode) as u8 as f32, 28.0);
+            ui.paint.fill(place, 8.0, CONTROL_OVER.with(CONTROL_OVER.a * over));
             if is_on > 0.0 {
                 ui.paint.fill(place, 8.0, Ink::corner_to_corner(place, &ACCENT.map(|(at, c)| (at, c.with(is_on)))));
             }
@@ -919,13 +925,13 @@ impl View for OverlayView {
         let Some(picture) = ui.paint.keep("the frozen screen", || ui.paint.picture_of(&shot.pixels)) else { return ui.wish(Wish::Close) };
         let scale = ui.paint.scale;
         self.react_to_keys(ui, &picture);
-        self.time += ui.seconds();
+        self.time += ui.waited();
         if self.typing.is_some() {
-            ui.keep_moving(); // for the blinking line
+            ui.wake_in(BLINK - self.time % BLINK); // for the blinking line
         }
 
         // The mouse is for the bars if it's on one, and otherwise for the picture.
-        let bars = self.place_bars(ui);
+        let bars = self.place_bars(scale);
         let is_on_bar = [bars.modes, bars.tools, bars.actions, bars.colors].iter().flatten().any(|bar| bar.has(ui.mouse()));
         if self.drag.is_some() || !is_on_bar {
             let at = self.mouse(ui);
@@ -954,22 +960,22 @@ impl View for OverlayView {
         }
 
         self.draw_screen(ui, &picture);
-        let bars = if matches!(ui.event(), Some(Event::Press(..) | Event::Release(..))) { bars } else { self.place_bars(ui) };
+        let bars = if matches!(ui.event(), Some(Event::Press(..) | Event::Release(..))) { bars } else { self.place_bars(scale) };
         let is_picking = !self.is_editing && !is_on_bar && matches!(self.mode, Mode::Area | Mode::Freehand);
         if (is_picking || matches!(self.drag, Some(Drag::Side { .. }))) && self.drag_allows_hover(ui) {
             self.draw_magnifier(ui, &picture);
         }
         if let Some(bar) = bars.modes {
-            self.draw_modes(ui, &picture, bar);
+            ui.arrive(id("modes"), (0.0, -16.0), |ui| self.draw_modes(ui, &picture, bar));
         }
         if let Some(bar) = bars.tools {
-            self.draw_tools(ui, &picture, bar);
+            ui.arrive(id("tools"), (-10.0, 0.0), |ui| self.draw_tools(ui, &picture, bar));
         }
         if let Some(bar) = bars.actions {
-            self.draw_actions(ui, &picture, bar);
+            ui.arrive(id("actions"), (0.0, -10.0), |ui| self.draw_actions(ui, &picture, bar));
         }
         if let Some(panel) = bars.colors {
-            self.draw_colors(ui, &picture, panel);
+            ui.arrive(id("colors"), (10.0, 0.0), |ui| self.draw_colors(ui, &picture, panel));
         }
     }
 
@@ -1110,6 +1116,29 @@ mod tests {
         v.tool = Some(Tool::Box);
         drag(&mut v, &[(100.0, 100.0)]);
         assert_eq!(v.marks.len(), 2, "a click isn't a box");
+    }
+
+    #[test]
+    fn the_bars_are_never_on_top_of_each_other() {
+        for (width, height, scale) in [(1920, 1080, 1.0), (1366, 768, 1.25), (3840, 2160, 2.0)] {
+            let mut v = view(Mode::Area);
+            v.shot = Rc::new(Shot::pretend(Pixels { width, height, bytes: Vec::new() }, scale, Vec::new()));
+            v.is_editing = true;
+            for i in 0..20 * 20 * 4 {
+                let (x, y) = ((i % 20) as f32 / 20.0 * width as f32, (i / 20 % 20) as f32 / 20.0 * height as f32);
+                let size = [6.0, 90.0, 400.0, 900.0][i / 400];
+                v.area = rect(x, y, size, size * 0.7).overlap(&v.shot.area());
+                for shows_colors in [false, true] {
+                    v.shows_colors = shows_colors;
+                    let bars = v.place_bars(scale);
+                    let all: Vec<_> = [bars.actions, bars.tools, bars.colors].into_iter().flatten().collect();
+                    for (n, a) in all.iter().enumerate() {
+                        assert!(a.x >= 0.0 && a.y >= 0.0 && a.right() <= width as f32 / scale && a.bottom() <= height as f32 / scale, "{:?} {a:?}", v.area);
+                        assert!(all[..n].iter().all(|b| a.overlap(b).w * a.overlap(b).h == 0.0), "{:?} at {scale}: {all:?}", v.area);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

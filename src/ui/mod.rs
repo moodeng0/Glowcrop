@@ -10,6 +10,7 @@ pub mod window;
 
 use paint::{Painter, Rect, rect};
 use std::{collections::HashMap, time::Instant};
+use windows_numerics::Matrix3x2;
 
 /// A name for a control, so it's the same one the next time the window is drawn.
 pub type Id = u64;
@@ -110,8 +111,11 @@ pub struct State {
     focus: Id,
     shows_focus: bool,
     order: Vec<Id>,
-    moving: HashMap<Id, f32>,
+    /// Numbers on their way to somewhere, and if they were used in this drawing
+    moving: HashMap<Id, (f32, bool)>,
     pub is_moving: bool,
+    /// If nothing moves: after how many seconds something will change anyway
+    pub wake: Option<f32>,
     pub needs_another: bool,
     pub pointer: Pointer,
     pub editor: widgets::Editor,
@@ -169,6 +173,7 @@ pub struct Ui<'a> {
     pub width: f32,
     pub height: f32,
     seconds: f32,
+    waited: f32,
     clip: Vec<Rect>,
     enabled: bool,
     tip: Option<(Id, Rect, &'static str, Tips)>,
@@ -189,9 +194,10 @@ impl<'a> Ui<'a> {
         let passed = state.last.map_or(0.0, |last| (now - last).as_secs_f32());
         // Nothing moved for a while, so the clock starts again with the first frame.
         let seconds = state.step.unwrap_or(if state.is_moving { passed.min(0.1) } else { 0.016 });
+        let waited = state.step.unwrap_or(passed);
         state.last = Some(now);
         state.event = event;
-        state.is_moving = false;
+        (state.is_moving, state.wake) = (false, None);
         state.needs_another = event.is_some_and(|e| !matches!(e, Event::Move(..))) || state.asked != 0 || state.asked_value.is_some();
         state.pointer = Pointer::Arrow;
         state.busy_places.clear();
@@ -219,7 +225,7 @@ impl<'a> Ui<'a> {
             }
         }
         state.order.clear();
-        Self { paint, state, width, height, seconds, clip: vec![rect(0.0, 0.0, width, height)], enabled: true, tip: None, tips: Tips::Below }
+        Self { paint, state, width, height, seconds, waited, clip: vec![rect(0.0, 0.0, width, height)], enabled: true, tip: None, tips: Tips::Below }
     }
 
     /// Call this after everything is drawn.
@@ -231,6 +237,10 @@ impl<'a> Ui<'a> {
             self.state.active = 0;
         }
         self.state.event = None;
+        if !self.state.needs_another {
+            // What isn't there anymore starts fresh when it comes back.
+            self.state.moving.retain(|_, (_, is_used)| std::mem::take(is_used));
+        }
     }
 
     /// Something changed that was drawn already, so draw it all once more.
@@ -327,8 +337,18 @@ impl<'a> Ui<'a> {
 
     /// Moves a number smoothly to where it should be. A higher speed gets there sooner.
     pub fn glide(&mut self, id: Id, to: f32, speed: f32) -> f32 {
+        self.glide_from(id, to, to, speed)
+    }
+
+    /// Goes from 0 to 1 when something comes into view.
+    pub fn appear(&mut self, id: Id, speed: f32) -> f32 {
+        self.glide_from(id, 0.0, 1.0, speed)
+    }
+
+    fn glide_from(&mut self, id: Id, from: f32, to: f32, speed: f32) -> f32 {
         let is_calm = self.state.is_calm;
-        let value = self.state.moving.entry(id).or_insert(to);
+        let (value, is_used) = self.state.moving.entry(id).or_insert((from, true));
+        *is_used = true;
         if (*value - to).abs() < 0.002 || is_calm {
             *value = to;
         } else {
@@ -342,8 +362,29 @@ impl<'a> Ui<'a> {
         self.seconds
     }
 
+    /// The real time since the last drawing, also if nothing moved for a while.
+    pub fn waited(&self) -> f32 {
+        self.waited
+    }
+
     pub fn keep_moving(&mut self) {
         self.state.is_moving = true;
+    }
+
+    /// Draws again after this many seconds, and rests until then.
+    pub fn wake_in(&mut self, seconds: f32) {
+        self.state.wake = Some(self.state.wake.map_or(seconds, |other| other.min(seconds)));
+    }
+
+    /// Fades something in while it moves to its place, from a little further away.
+    pub fn arrive(&mut self, id: Id, (x, y): (f32, f32), draw: impl FnOnce(&mut Self)) {
+        let part = self.appear(id, 18.0);
+        if part >= 1.0 {
+            return draw(self);
+        }
+        let (paint, left) = (self.paint, 1.0 - part);
+        let by = Matrix3x2 { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, m31: x * left, m32: y * left };
+        paint.inside(rect(0.0, 0.0, self.width, self.height), 0.0, part, || paint.moved(by, || draw(self)));
     }
 
     /// Only draws, and only reacts, inside an area.
@@ -365,18 +406,19 @@ impl<'a> Ui<'a> {
     }
 
     fn draw_tip(&mut self) {
+        const TIP: Id = id("tip") & !1;
         let Some((id, area, words, place)) = self.tip else {
             self.state.tip = None;
             return;
         };
         let waited = match self.state.tip {
-            Some((same, waited)) if same == id => waited + self.seconds,
+            Some((same, waited)) if same == id => waited + self.waited,
             _ => 0.0,
         };
         self.state.tip = Some((id, waited));
-        if waited < 0.55 {
-            self.keep_moving();
-            return;
+        const PATIENCE: f32 = 0.55;
+        if waited < PATIENCE {
+            return self.wake_in(PATIENCE - waited);
         }
         let font = paint::Font::new(12.0);
         let (w, h) = self.paint.measure(words, font);
@@ -389,9 +431,11 @@ impl<'a> Ui<'a> {
             ((area.x + area.w / 2.0 - w / 2.0).clamp(6.0, self.width - w - 6.0), y)
         };
         let bubble = rect(x, y, w, h);
-        self.paint.shadow(bubble, 6.0);
-        self.paint.fill(bubble, 6.0, paint::rgb(0x2A262B));
-        self.paint.outline(bubble, 6.0, 1.0, paint::white(0.12));
-        self.paint.text(words, bubble, font, paint::Align::Center, widgets::TEXT);
+        self.arrive(id ^ TIP, if place == Tips::Beside { (-5.0, 0.0) } else { (0.0, -4.0) }, |ui| {
+            ui.paint.shadow(bubble, 6.0);
+            ui.paint.fill(bubble, 6.0, paint::rgb(0x2A262B));
+            ui.paint.outline(bubble, 6.0, 1.0, paint::white(0.12));
+            ui.paint.text(words, bubble, font, paint::Align::Center, widgets::TEXT);
+        });
     }
 }

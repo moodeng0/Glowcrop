@@ -105,6 +105,8 @@ const CLASS: PCWSTR = w!("Glowcrop window");
 /// The kinds of glass Windows can put behind a window
 const STRONG_BLUR: i32 = 3;
 const NO_GLASS: i32 = 1;
+/// The timer for a view that rests until something changes
+const WAKE: usize = 1;
 
 impl Window {
     pub fn open(kind: Kind, view: Box<dyn View>) -> Result<Rc<Self>> {
@@ -219,9 +221,10 @@ impl Window {
         }
         unsafe {
             #[cfg(feature = "film")]
-            if std::env::var_os("GLOWCROP_QUIET").is_some() {
-                // For tests: a window that stays out of the way
-                let _ = SetWindowPos(self.handle(), None, -5000, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if let Some(how) = std::env::var_os("GLOWCROP_QUIET") {
+                // For tests: a window that stays out of the way. With "edge" one pixel is on the screen, or it never gets to move.
+                let x = if how == "edge" { 1 - self.size.get().0 as i32 } else { -5000 };
+                let _ = SetWindowPos(self.handle(), None, x, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 self.draw(None);
                 let _ = ShowWindow(self.handle(), SW_SHOWNA);
                 return;
@@ -266,6 +269,7 @@ impl Window {
         if let Ok(mut view) = self.view.try_borrow_mut() {
             view.went_away();
         }
+        app::rest_soon();
     }
 
     /// Passes on keys for a new shortcut.
@@ -301,7 +305,7 @@ impl Window {
     // ---- Drawing ----
 
     fn make_screen(&self) -> Result<Screen> {
-        let gpu = Gpu::new()?;
+        let gpu = Gpu::shared()?;
         let (width, height) = self.size.get();
         unsafe {
             let factory: IDXGIFactory2 = gpu.dxgi.GetAdapter()?.GetParent()?;
@@ -345,6 +349,7 @@ impl Window {
                 break;
             }
             self.screen.borrow_mut().take();
+            Gpu::forget();
         }
         self.is_drawing.set(false);
 
@@ -352,15 +357,17 @@ impl Window {
             let state = self.state.borrow();
             reader.update(&state.nodes, state.focus(), &state.status, self.scale.get());
         }
-        let (wishes, pointer, is_moving) = {
+        let (wishes, pointer, is_moving, wake) = {
             let mut state = self.state.borrow_mut();
-            (std::mem::take(&mut state.wishes), state.pointer, state.is_moving)
+            (std::mem::take(&mut state.wishes), state.pointer, state.is_moving, state.wake)
         };
         if event.is_some() {
             self.show_pointer(pointer);
         }
         if is_moving {
             self.redraw();
+        } else if let Some(seconds) = wake {
+            unsafe { SetTimer(Some(self.handle()), WAKE, (seconds * 1000.0).ceil() as u32, None) };
         }
         for wish in wishes {
             self.grant(wish);
@@ -469,6 +476,10 @@ impl Window {
                     }
                 }
                 WM_ERASEBKGND => return Some(1),
+                WM_TIMER if w.0 == WAKE => {
+                    let _ = KillTimer(Some(self.handle()), WAKE);
+                    self.redraw();
+                }
                 WM_SIZE if w.0 as u32 != SIZE_MINIMIZED => {
                     self.size.set((((l.0 as u32) & 0xFFFF).max(1), ((l.0 as u32) >> 16).max(1)));
                     if IsWindowVisible(self.handle()).as_bool() {
@@ -601,6 +612,7 @@ impl Window {
                 WM_DESTROY => {
                     self.screen.borrow_mut().take();
                     self.reader.borrow_mut().take();
+                    app::rest_soon();
                     app::grant(Wish::Closed(self.handle().0 as isize));
                 }
                 WM_QUERYENDSESSION => return Some(1),

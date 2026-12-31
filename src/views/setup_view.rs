@@ -1,6 +1,6 @@
 //! The installer window. It installs, updates and removes Glowcrop.
 
-use super::{BLUE, DARK, VIOLET, light, logo};
+use super::{BLUE, DARK, VIOLET, grain, light, logo};
 use crate::{
     app::Wish,
     settings::starts_with_windows,
@@ -109,6 +109,7 @@ impl SetupView {
     fn draw_background(&mut self, ui: &mut Ui) {
         let (paint, w, h) = (ui.paint, ui.width, ui.height);
         paint.fill(rect(0.0, 0.0, w, h), 0.0, DARK.with(0.71));
+        grain(ui);
         light(paint, rect(-420.0, -330.0, 900.0, 700.0), VIOLET, 0.5);
         light(paint, rect(w - 480.0, h - 310.0, 900.0, 640.0), BLUE, 0.55);
         const SIZE: u32 = 520;

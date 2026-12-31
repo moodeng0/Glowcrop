@@ -9,7 +9,7 @@ use windows::{
     Win32::{
         Foundation::{ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, SYSTEMTIME},
         Globalization::*,
-        System::{Com::*, DataExchange::*, Memory::*, Registry::*, SystemInformation::GetLocalTime},
+        System::{Com::*, DataExchange::*, Memory::*, Registry::*, SystemInformation::GetLocalTime, Threading::*},
         UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
     },
     core::*,
@@ -120,6 +120,15 @@ fn path_of(item: &IShellItem) -> Option<PathBuf> {
         let path = name.to_string().ok().map(PathBuf::from);
         CoTaskMemFree(Some(name.0 as _));
         path
+    }
+}
+
+/// Gives back memory that's only kept in case it's needed again.
+pub fn give_back_memory() {
+    let version_and_flags = [1u32, 0];
+    unsafe {
+        let _ = HeapSetInformation(None, HeapOptimizeResources, Some(version_and_flags.as_ptr() as _), size_of_val(&version_and_flags));
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 

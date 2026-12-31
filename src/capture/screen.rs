@@ -93,7 +93,8 @@ impl Shot {
         let area = area.overlap(&self.area());
         let (x, y, w, h) = (area.x as usize, area.y as usize, area.w as usize, area.h as usize);
         let wide = self.pixels.width as usize;
-        let bytes = (y..y + h).flat_map(|row| &self.pixels.bytes[(row * wide + x) * 4..(row * wide + x + w) * 4]).copied().collect();
+        let mut bytes = Vec::with_capacity(w * h * 4);
+        (y..y + h).for_each(|row| bytes.extend_from_slice(&self.pixels.bytes[(row * wide + x) * 4..(row * wide + x + w) * 4]));
         Pixels { width: w as u32, height: h as u32, bytes }
     }
 

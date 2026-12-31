@@ -13,7 +13,7 @@
 //!   copy                         copies finished.png, but only on a hidden desktop, never over your own clipboard
 
 use crate::{
-    app::{Failed, Shared, THUMB},
+    app::{Failed, REFRESH, Shared, THUMB},
     capture::{files, screen::Shot, thumbs::Thumbs},
     settings::Settings,
     ui::{Event, Key, State, paint::*, window::{View, draw_on}},
@@ -105,7 +105,7 @@ impl Film {
                 Box::new(OverlayView::new(settings, Rc::new(shot), outbox.clone()))
             }
             "message" => {
-                let message = Message { title: "Copied".into(), words: "Also saved in Glowcrop".into(), picture: Some(pretend_screen(1.0).pixels), can_be_viewed: true };
+                let message = Message { title: "Copied".into(), words: "Also saved in Glowcrop".into(), is_good: true, picture: Some(pretend_screen(1.0).pixels), can_be_viewed: true };
                 Box::new(MessageView::new(settings, message))
             }
             "countdown" => Box::new(MessageView::countdown(settings, 5)),
@@ -184,6 +184,11 @@ impl Film {
             "thumbs" => {
                 std::thread::sleep(std::time::Duration::from_millis(900));
                 self.view.message(THUMB, 0, 0);
+                self.draw(None)
+            }
+            // Looks in the folder again
+            "refresh" => {
+                self.view.message(REFRESH, 0, 0);
                 self.draw(None)
             }
             "wait" => {

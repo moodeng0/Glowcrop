@@ -9,7 +9,7 @@ use crate::{
     system,
     tray::Tray,
     ui::{
-        paint::Pixels,
+        paint::{Gpu, Pixels},
         window::{Kind, Place, Window},
     },
     views::{
@@ -84,6 +84,8 @@ const TAKE_WHOLE_SCREEN: i32 = 2;
 pub const SOON: usize = 1;
 /// The timer that waits until you let go of the keys
 pub const KEYS: usize = 2;
+/// The timer that starts when a window closes
+pub const REST: usize = 3;
 
 /// What came out of a screenshot, after the slow work on another thread.
 struct Done {
@@ -141,6 +143,7 @@ pub fn run(words: &[String]) {
     } else {
         run_app(words);
     }
+    Gpu::forget();
 }
 
 fn run_setup(is_removing: bool) {
@@ -195,6 +198,13 @@ fn run_app(words: &[String]) {
     }
     wait_for_messages(&[(&close, &|| app.quit()), (&open, &|| app.open())]);
     APP.with(|current| current.borrow_mut().take());
+}
+
+/// The next window opens a lot faster if everything for drawing is still there, so it stays for a moment.
+pub fn rest_soon() {
+    if let Some(app) = current() {
+        unsafe { SetTimer(Some(app.tray.window()), REST, 20_000, None) };
+    }
 }
 
 fn complain() {
@@ -260,6 +270,15 @@ impl App {
         if !std::mem::replace(&mut settings.has_shown_tray_tip, true) {
             settings.save();
             self.tray.tip(w!("Glowcrop is still running"), w!("It waits for your shortcut. Right-click this icon to exit."));
+        }
+    }
+
+    /// No window was opened for a while, so give the memory back.
+    pub fn rest(&self) {
+        unsafe { _ = KillTimer(Some(self.tray.window()), REST) };
+        if Gpu::is_idle() {
+            Gpu::forget();
+            system::give_back_memory();
         }
     }
 
@@ -354,9 +373,12 @@ impl App {
 
     fn take(&self, is_whole_screen: bool) {
         self.close_message();
+        if !is_whole_screen {
+            Gpu::prepare(); // while Windows copies the screen
+        }
         let Ok(shot) = Shot::take(self.settings.borrow().shows_pointer) else {
             self.come_back();
-            return self.tell("That didn't work", "Windows didn't give a picture of the screen.", None, None);
+            return self.tell("That didn't work", "Windows didn't give a picture of the screen.", false, None, None);
         };
         if is_whole_screen {
             let pixels = shot.cut(shot.monitors[shot.current].area);
@@ -412,7 +434,7 @@ impl App {
             let code = to_hex(color);
             system::copy_for(Some(self.tray.window()), &code);
             let picture = Pixels { width: 1, height: 1, bytes: vec![color.b, color.g, color.r, 255] };
-            return self.tell("Color copied", &code, Some(Pixels { width: 200, height: 140, bytes: picture.bytes.repeat(200 * 140) }), None);
+            return self.tell("Color copied", &code, true, Some(Pixels { width: 200, height: 140, bytes: picture.bytes.repeat(200 * 140) }), None);
         }
         let (sender, inbox) = (self.sender.clone(), self.tray.window().0 as isize);
         let worker = std::thread::spawn(move || {
@@ -463,15 +485,15 @@ impl App {
                 (_, Copies::Nothing, None) => continue,
             };
             if self.settings.borrow().shows_message || done.problem.is_some() {
-                self.tell(title, &words, Some(done.picture), done.file);
+                self.tell(title, &words, done.problem.is_none(), Some(done.picture), done.file);
             }
         }
     }
 
     // ---- Messages near the clock ----
 
-    fn tell(&self, title: &str, words: &str, picture: Option<Pixels>, file: Option<PathBuf>) {
-        let message = Message { title: title.into(), words: words.into(), picture: picture.map(small), can_be_viewed: file.is_some() };
+    fn tell(&self, title: &str, words: &str, is_good: bool, picture: Option<Pixels>, file: Option<PathBuf>) {
+        let message = Message { title: title.into(), words: words.into(), is_good, picture: picture.map(small), can_be_viewed: file.is_some() };
         *self.last_file.borrow_mut() = file;
         self.show_message(MessageView::new(self.settings.clone(), message));
     }

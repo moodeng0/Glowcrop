@@ -1,6 +1,6 @@
 //! The controls, in the same style as Glowpane and Glowbar.
 
-use super::{Event, Id, Key, Pointer, Role, Ui, id, paint::*};
+use super::{Event, Id, Key, Pointer, Response, Role, Ui, id, paint::*};
 
 pub const TEXT: Color = rgb(0xF4F0F3);
 pub const SOFT: Color = rgb(0xABA3AA);
@@ -43,11 +43,18 @@ impl Ui<'_> {
         self.paint.measure(words, NORMAL).0.ceil() + 32.0
     }
 
+    /// What most buttons look like, without the words. It gets lighter under the mouse and darker when you press it.
+    pub fn surface(&mut self, me: Id, area: Rect, corner: f32, touch: &Response) {
+        let over = self.glide(me ^ 2, if touch.is_down { -0.6 } else { touch.is_over as u8 as f32 }, 24.0);
+        self.paint.fill(area, corner, white(CONTROL.a + (CONTROL_OVER.a - CONTROL.a) * over));
+        self.paint.outline(area, corner, 1.0, white(0.06 + 0.05 * over.max(0.0)));
+    }
+
     pub fn button(&mut self, name: &str, area: Rect) -> bool {
         let me = id(name);
         let touch = self.touch(me, area, Pointer::Arrow);
         self.describe(me, Role::Button, name, area, String::new(), false);
-        self.paint.fill(area, 6.0, if touch.is_over { CONTROL_OVER } else { CONTROL });
+        self.surface(me, area, 6.0, &touch);
         self.paint.text(name, area, NORMAL, Align::Center, TEXT.with(self.strength()));
         if touch.has_focus {
             self.focus_ring(area, 6.0);
@@ -63,8 +70,12 @@ impl Ui<'_> {
         let light = self.glide(me ^ 2, if touch.is_down || !touch.is_over { 0.0 } else { 0.22 }, 22.0);
         if self.is_enabled() {
             let faded = if touch.is_down { 0.8 } else { 1.0 };
+            if light > 0.0 {
+                self.paint.glow(area, 7.0, 12.0, &ACCENT, light * 1.6);
+            }
             self.paint.fill(area, 7.0, Ink::corner_to_corner(area, &ACCENT.map(|(at, c)| (at, c.with(faded)))));
             self.paint.fill(area, 7.0, white(light));
+            self.paint.outline(area, 7.0, 1.0, white(0.16));
             self.paint.text(name, area, STRONG, Align::Center, white(1.0));
         } else {
             self.paint.fill(area, 7.0, CONTROL);
@@ -83,9 +94,8 @@ impl Ui<'_> {
         self.skip_with_tab();
         self.describe(me, Role::Button, name, area, String::new(), false);
         self.state.busy_places.push(area);
-        if touch.is_over {
-            self.paint.fill(area, 0.0, CONTROL_OVER);
-        }
+        let over = self.glide(me ^ 2, touch.is_over as u8 as f32, 28.0);
+        self.paint.fill(area, 0.0, CONTROL_OVER.with(CONTROL_OVER.a * over));
         draw(self.paint, area, TEXT.with(self.strength()));
         self.tip(me, area, name, &touch);
         touch.is_clicked
@@ -223,6 +233,7 @@ impl Ui<'_> {
             self.paint.outline(area, 10.0, 2.0, white(0.4 * over));
         }
         if chosen > 0.0 {
+            self.paint.glow(area, 10.0, 9.0, &ACCENT, 0.3 * chosen);
             self.paint.outline(area, 10.0, 2.0, Ink::corner_to_corner(area, &ACCENT.map(|(at, c)| (at, c.with(chosen)))));
         }
         if touch.has_focus {
@@ -231,6 +242,9 @@ impl Ui<'_> {
         touch.is_clicked && !is_chosen
     }
 }
+
+/// How long the line where you type is there, and then how long it's gone.
+pub const BLINK: f32 = 0.53;
 
 /// What you're typing.
 #[derive(Default)]
@@ -351,12 +365,12 @@ impl Ui<'_> {
         }
         self.paint.text(&shown, inner, FONT, Align::Left, TEXT.with(self.strength()));
         if has_keyboard && editor.owner == me {
-            editor.blink += self.seconds();
-            if editor.blink % 1.06 < 0.53 {
+            editor.blink += self.waited();
+            if editor.blink % (2.0 * BLINK) < BLINK {
                 let x = inner.x + self.paint.measure(&editor.text[..editor.at.min(editor.text.len())].iter().collect::<String>(), FONT).0;
                 self.paint.fill(rect(x.round(), area.y + 9.0, 1.0, area.h - 18.0), 0.0, TEXT);
             }
-            self.keep_moving();
+            self.wake_in(BLINK - editor.blink % BLINK);
         }
         self.state.editor = editor;
         changed

@@ -28,12 +28,25 @@ enum Look {
 pub struct Viewer {
     pub path: PathBuf,
     look: Look,
+    came: From,
     /// 1 shows the whole picture
     zoom: f32,
+    /// What the zoom is on its way to, and the place that stays where it is, from the middle of the panel
+    goal: f32,
+    anchor: (f32, f32),
     /// The place in the picture that's in the middle, in its own pixels
     middle: (f32, f32),
     /// Where the mouse was the last time, while its button is down, and if it moved since then
     held: Option<((f32, f32), bool)>,
+}
+
+/// Where a picture comes from when it opens.
+#[derive(Clone, Copy)]
+pub enum From {
+    /// The small one that was clicked
+    Small(Rect),
+    /// -1 for the left, 1 for the right, 0 if it's just there
+    Side(f32),
 }
 
 const PICTURE: Id = id("the big picture");
@@ -41,8 +54,8 @@ const PICTURE: Id = id("the big picture");
 const CLOSEST: f32 = 12.0;
 
 impl Viewer {
-    pub fn new(path: PathBuf) -> Self {
-        Self { path, look: Look::Loading, zoom: 1.0, middle: (0.0, 0.0), held: None }
+    pub fn new(path: PathBuf, came: From) -> Self {
+        Self { path, look: Look::Loading, came, zoom: 1.0, goal: 1.0, anchor: (0.0, 0.0), middle: (0.0, 0.0), held: None }
     }
 
     /// The picture is loaded now, or it can't be.
@@ -92,7 +105,7 @@ impl Viewer {
         let me = id(name);
         let touch = ui.touch(me, area, Pointer::Hand);
         ui.describe(me, crate::ui::Role::Button, name, area, String::new(), false);
-        ui.paint.fill(area, 7.0, if touch.is_over { CONTROL_OVER } else { CONTROL });
+        ui.surface(me, area, 7.0, &touch);
         ui.paint.text(icon, area, Font::icons(14.0), Align::Center, TEXT);
         if touch.has_focus {
             ui.focus_ring(area, 7.0);
@@ -132,7 +145,9 @@ impl Viewer {
                 match picture {
                     Some(picture) => {
                         let (from, to) = Self::places(panel, ui.paint.scale, part, self.middle, size);
-                        ui.paint.inside(panel, 12.0, 1.0, || ui.paint.part(&picture, from, to, part < 2.0));
+                        let open = ui.appear(id(&self.path.to_string_lossy()) ^ 128, 15.0);
+                        let to = self.on_its_way(to, open);
+                        ui.paint.inside(panel, 12.0, (open * 1.6).min(1.0), || ui.paint.part(&picture, from, to, part < 2.0));
                     }
                     None => ui.paint.text("This picture is too big to show here", panel, NORMAL, Align::Center, SOFT),
                 }
@@ -141,7 +156,9 @@ impl Viewer {
         ui.paint.outline(panel, 12.0, 1.0, white(0.1));
 
         for (place, icon, touch) in arrows {
-            ui.paint.fill(place, 20.0, if touch.is_over { rgb(0x4A4150) } else { DARK.with(0.78) });
+            let over = ui.glide(id(icon) ^ 2, touch.is_over as u8 as f32, 24.0);
+            ui.paint.fill(place, 20.0, DARK.with(0.78));
+            ui.paint.fill(place, 20.0, rgb(0x4A4150).with(over));
             ui.paint.outline(place, 20.0, 1.0, white(0.16));
             ui.paint.text(icon, place, Font::icons(14.0), Align::Center, TEXT);
             if touch.has_focus {
@@ -149,6 +166,20 @@ impl Viewer {
             }
         }
         shown
+    }
+
+    /// Where the picture is while it's opening. `part` goes from 0 to 1.
+    fn on_its_way(&self, to: Rect, part: f32) -> Rect {
+        let start = match self.came {
+            From::Side(side) => to.shift(side * 48.0, 0.0),
+            // As big as the small one, in the same place
+            From::Small(small) => {
+                let size = (small.w / to.w).max(small.h / to.h);
+                rect(small.x + (small.w - to.w * size) / 2.0, small.middle() - to.h * size / 2.0, to.w * size, to.h * size)
+            }
+        };
+        let mix = |a: f32, b: f32| a + (b - a) * part;
+        rect(mix(start.x, to.x), mix(start.y, to.y), mix(start.w, to.w), mix(start.h, to.h))
     }
 
     /// Lets the mouse zoom and move the picture. Returns how big one pixel is on the screen.
@@ -159,9 +190,8 @@ impl Viewer {
         let mouse = ui.mouse();
         // From the middle of the panel, in real pixels
         let away = ((mouse.0 - panel.x - panel.w / 2.0) * scale, (mouse.1 - panel.middle()) * scale);
-        let mut zoom = self.zoom;
 
-        let can_move = self.zoom > 1.001;
+        let can_move = self.goal > 1.001;
         let pointer = if can_move { Pointer::Move } else if whole < 1.0 { Pointer::Hand } else { Pointer::Arrow };
         let touch = ui.touch(PICTURE, if is_on_arrow { rect(0.0, 0.0, 0.0, 0.0) } else { panel }, pointer);
         ui.skip_with_tab();
@@ -178,7 +208,7 @@ impl Viewer {
         }
         if touch.is_clicked && !self.held.is_some_and(|(_, has_moved)| has_moved) && whole < 1.0 {
             // A click goes from the whole picture to its real size, and back.
-            zoom = if can_move { 1.0 } else { 1.0 / whole };
+            (self.goal, self.anchor) = (if can_move { 1.0 } else { 1.0 / whole }, away);
         }
         if !touch.is_down || touch.is_clicked {
             self.held = None;
@@ -186,12 +216,13 @@ impl Viewer {
         if let Some(Event::Wheel(turns)) = ui.event()
             && panel.has(mouse)
         {
-            zoom *= 1.2f32.powf(turns);
+            (self.goal, self.anchor) = (self.goal * 1.2f32.powf(turns), away);
         }
-        zoom = zoom.clamp(1.0, most);
+        self.goal = self.goal.clamp(1.0, most);
+        let zoom = ui.glide(id("zoom"), self.goal, 22.0);
         if zoom != self.zoom {
             // What's under the mouse stays there.
-            let (old, new) = (whole * self.zoom, whole * zoom);
+            let (old, new, away) = (whole * self.zoom, whole * zoom, self.anchor);
             self.middle = (self.middle.0 + away.0 / old - away.0 / new, self.middle.1 + away.1 / old - away.1 / new);
             self.zoom = zoom;
         }

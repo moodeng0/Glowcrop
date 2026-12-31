@@ -6,6 +6,7 @@ use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
+    thread::JoinHandle,
 };
 use windows::{
     Win32::{
@@ -151,7 +152,7 @@ impl Font {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Align {
     Left,
     Center,
@@ -166,21 +167,65 @@ pub struct Gpu {
     pub factory: ID2D1Factory1,
     pub write: IDWriteFactory,
     pub wic: IWICImagingFactory,
+    /// For lines with round ends
+    pen: ID2D1StrokeStyle1,
+}
+
+thread_local! {
+    /// The link that every window uses
+    static SHARED: RefCell<Option<Rc<Gpu>>> = const { RefCell::new(None) };
+    /// One that's still being made
+    static EARLY: RefCell<Option<JoinHandle<Result<ID3D11Device>>>> = const { RefCell::new(None) };
 }
 
 impl Gpu {
+    /// Making a link takes a tenth of a second, so all windows share one, and it's still there for the next window.
+    pub fn shared() -> Result<Rc<Self>> {
+        if let Some(gpu) = SHARED.with_borrow(Clone::clone) {
+            return Ok(gpu);
+        }
+        let gpu = Self::new()?;
+        SHARED.set(Some(gpu.clone()));
+        Ok(gpu)
+    }
+
+    /// Starts making the link on another thread, because a window is about to need it.
+    pub fn prepare() {
+        if SHARED.with_borrow(Option::is_none) && EARLY.with_borrow(Option::is_none) {
+            EARLY.set(Some(std::thread::spawn(Self::connect)));
+        }
+    }
+
+    /// The next window makes a new link.
+    pub fn forget() {
+        SHARED.take();
+        EARLY.take();
+    }
+
+    /// True if no window is using the shared link.
+    pub fn is_idle() -> bool {
+        SHARED.with_borrow(|gpu| gpu.as_ref().is_none_or(|gpu| Rc::strong_count(gpu) == 1))
+    }
+
+    fn connect() -> Result<ID3D11Device> {
+        let connect = |kind| {
+            let mut device = None;
+            unsafe { D3D11CreateDevice(None, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, None) }.map(|_| device)
+        };
+        // Without a graphics card, Windows can still draw with the processor.
+        connect(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| connect(D3D_DRIVER_TYPE_WARP))?.ok_or_else(Error::empty)
+    }
+
     pub fn new() -> Result<Rc<Self>> {
         unsafe {
-            let connect = |kind| {
-                let mut device = None;
-                D3D11CreateDevice(None, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, None)
-                    .map(|_| device)
-            };
-            // Without a graphics card, Windows can still draw with the processor.
-            let d3d = connect(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| connect(D3D_DRIVER_TYPE_WARP))?.ok_or_else(Error::empty)?;
+            let d3d = EARLY.take().and_then(|early| early.join().ok()).unwrap_or_else(Self::connect)?;
             let dxgi: IDXGIDevice = d3d.cast()?;
+            // Normally up to three finished pictures wait for the screen, and then everything lags behind the mouse.
+            dxgi.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
             let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let round = D2D1_STROKE_STYLE_PROPERTIES1 { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
             Ok(Rc::new(Self {
+                pen: factory.CreateStrokeStyle(&round, None)?,
                 d2d: factory.CreateDevice(&dxgi)?,
                 d3d,
                 dxgi,
@@ -208,14 +253,29 @@ pub struct Painter {
     pub scale: f32,
     formats: RefCell<HashMap<(u32, i32, Letters), IDWriteTextFormat>>,
     kept: RefCell<HashMap<u64, (Picture, u32)>>,
+    /// Words that are ready to be drawn, how big they are, and the last frame they were in
+    words: RefCell<HashMap<u64, (Words, u32)>>,
+    mixes: RefCell<HashMap<u64, (ID2D1GradientStopCollection, u32)>>,
     frame: Cell<u32>,
+}
+
+#[derive(Clone)]
+struct Words {
+    layout: IDWriteTextLayout,
+    size: (f32, f32),
+}
+
+fn hash_of(name: impl Hash) -> u64 {
+    let mut hash = DefaultHasher::new();
+    name.hash(&mut hash);
+    hash.finish()
 }
 
 impl Painter {
     pub fn new(gpu: Rc<Gpu>, scale: f32) -> Result<Self> {
         let dc = unsafe { gpu.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
         unsafe { dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE) };
-        let painter = Self { gpu, dc, scale, formats: Default::default(), kept: Default::default(), frame: Cell::new(0) };
+        let painter = Self { gpu, dc, scale, formats: Default::default(), kept: Default::default(), words: Default::default(), mixes: Default::default(), frame: Cell::new(0) };
         painter.set_scale(scale);
         Ok(painter)
     }
@@ -227,9 +287,18 @@ impl Painter {
     // ---- Shapes ----
 
     fn brush(&self, ink: &Ink) -> Result<ID2D1Brush> {
-        let list = |stops: &[(f32, Color)]| unsafe {
+        // Windows needs a while to mix colors, so those are kept.
+        let list = |stops: &[(f32, Color)]| {
+            let (mut mixes, frame) = (self.mixes.borrow_mut(), self.frame.get());
+            let key = hash_of(stops.iter().map(|(at, c)| (at.to_bits(), c.r, c.g, c.b, c.a.to_bits())).collect::<Vec<_>>());
+            if let Some((known, used)) = mixes.get_mut(&key) {
+                *used = frame;
+                return Ok(known.clone());
+            }
             let stops: Vec<_> = stops.iter().map(|&(position, color)| D2D1_GRADIENT_STOP { position, color: color.native() }).collect();
-            self.dc.cast::<ID2D1RenderTarget>()?.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            let new = unsafe { self.dc.cast::<ID2D1RenderTarget>()?.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)? };
+            mixes.insert(key, (new.clone(), frame));
+            Ok::<_, Error>(new)
         };
         unsafe {
             match ink {
@@ -285,17 +354,9 @@ impl Painter {
 
     pub fn line(&self, points: &[(f32, f32)], thickness: f32, ink: impl Into<Ink>) {
         let Ok(brush) = self.brush(&ink.into()) else { return };
-        unsafe {
-            let style = self.round_pen();
-            for pair in points.windows(2) {
-                self.dc.DrawLine(Vector2::new(pair[0].0, pair[0].1), Vector2::new(pair[1].0, pair[1].1), &brush, thickness, style.as_ref());
-            }
+        for pair in points.windows(2) {
+            unsafe { self.dc.DrawLine(Vector2::new(pair[0].0, pair[0].1), Vector2::new(pair[1].0, pair[1].1), &brush, thickness, &self.gpu.pen) };
         }
-    }
-
-    fn round_pen(&self) -> Option<ID2D1StrokeStyle> {
-        let round = D2D1_STROKE_STYLE_PROPERTIES1 { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
-        unsafe { self.gpu.factory.CreateStrokeStyle(&round, None).and_then(|s| s.cast()).ok() }
     }
 
     /// One shape through all the points. A smooth one bends a little instead of having corners.
@@ -327,7 +388,7 @@ impl Painter {
             return;
         }
         let (Ok(shape), Ok(brush)) = (self.path(points, is_smooth, is_closed), self.brush(&ink.into())) else { return };
-        unsafe { self.dc.DrawGeometry(&shape, &brush, thickness, self.round_pen().as_ref()) };
+        unsafe { self.dc.DrawGeometry(&shape, &brush, thickness, &self.gpu.pen) };
     }
 
     pub fn polygon(&self, points: &[(f32, f32)], ink: impl Into<Ink>) {
@@ -345,13 +406,16 @@ impl Painter {
 
     /// Light around a box that gets weaker further away.
     pub fn glow(&self, area: Rect, corner: f32, reach: f32, colors: &[(f32, Color)], strength: f32) {
+        let Ok(brush) = self.brush(&Ink::corner_to_corner(area, colors)) else { return };
         let steps = 10;
         let ring = reach / steps as f32;
         for i in 0..steps {
             let left = 1.0 - (i as f32 + 0.5) / steps as f32;
-            let far = (i + 1) as f32 * ring;
-            let faded: Vec<_> = colors.iter().map(|&(at, c)| (at, c.with(strength * left * left))).collect();
-            self.outline(area.inset(-far), corner + far, ring + 0.3, Ink::corner_to_corner(area, &faded));
+            let far = (i as f32 + 0.5) * ring;
+            unsafe {
+                brush.SetOpacity(strength * left * left);
+                self.dc.DrawRoundedRectangle(&Self::rounded(area.inset(-far), corner + far), &brush, ring + 0.3, None);
+            }
         }
     }
 
@@ -397,46 +461,52 @@ impl Painter {
         }
     }
 
-    pub fn layout(&self, words: &str, font: Font, width: f32) -> Result<IDWriteTextLayout> {
+    /// Works out where all the letters go. That's slow, so it's kept for as long as the words are in every frame.
+    /// With an `align` they end in "…" if they don't fit.
+    fn layout(&self, words: &str, font: Font, width: f32, align: Option<Align>) -> Result<Words> {
+        let key = hash_of((words, font.size.to_bits(), font.weight, font.letters, width.to_bits(), align));
+        let frame = self.frame.get();
+        if let Some((known, used)) = self.words.borrow_mut().get_mut(&key) {
+            *used = frame;
+            return Ok(known.clone());
+        }
         let text: Vec<u16> = words.encode_utf16().collect();
-        unsafe { self.gpu.write.CreateTextLayout(&text, &self.format(font)?, width.max(0.0), 1000.0) }
+        unsafe {
+            let layout = self.gpu.write.CreateTextLayout(&text, &self.format(font)?, width.max(0.0), 1000.0)?;
+            if let Some(align) = align {
+                layout.SetTextAlignment(match align {
+                    Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                    Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                    Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                })?;
+                let trimming = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+                layout.SetTrimming(&trimming, &self.gpu.write.CreateEllipsisTrimmingSign(&layout)?)?;
+            }
+            let mut size = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut size)?;
+            let new = Words { layout, size: (size.widthIncludingTrailingWhitespace, size.height) };
+            self.words.borrow_mut().insert(key, (new.clone(), frame));
+            Ok(new)
+        }
     }
 
     /// How wide and tall some words are.
     pub fn measure(&self, words: &str, font: Font) -> (f32, f32) {
-        let mut size = DWRITE_TEXT_METRICS::default();
-        match self.layout(words, font, 10000.0) {
-            Ok(layout) if unsafe { layout.GetMetrics(&mut size) }.is_ok() => (size.widthIncludingTrailingWhitespace, size.height),
-            _ => (0.0, 0.0),
-        }
+        self.layout(words, font, 10000.0, None).map_or((0.0, 0.0), |words| words.size)
     }
 
     /// Words on one line, in the middle of an area from top to bottom. They end in "…" if they don't fit.
     pub fn text(&self, words: &str, area: Rect, font: Font, align: Align, ink: impl Into<Ink>) {
-        let (Ok(layout), Ok(brush)) = (self.layout(words, font, area.w), self.brush(&ink.into())) else { return };
-        unsafe {
-            let _ = layout.SetTextAlignment(match align {
-                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
-                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            });
-            if let Ok(sign) = self.gpu.write.CreateEllipsisTrimmingSign(&layout) {
-                let trimming = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
-                let _ = layout.SetTrimming(&trimming, &sign);
-            }
-            let mut size = DWRITE_TEXT_METRICS::default();
-            let _ = layout.GetMetrics(&mut size);
-            let y = area.middle() - size.height / 2.0;
-            // Whole pixels keep small letters sharp.
-            let y = (y * self.scale).round() / self.scale;
-            self.dc.DrawTextLayout(Vector2::new(area.x, y), &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-        }
+        let (Ok(words), Ok(brush)) = (self.layout(words, font, area.w, Some(align)), self.brush(&ink.into())) else { return };
+        // Whole pixels keep small letters sharp.
+        let y = ((area.middle() - words.size.1 / 2.0) * self.scale).round() / self.scale;
+        unsafe { self.dc.DrawTextLayout(Vector2::new(area.x, y), &words.layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
     }
 
     /// Words that can have more than one line, starting at a corner.
     pub fn paragraph(&self, words: &str, x: f32, y: f32, font: Font, ink: impl Into<Ink>) {
-        if let (Ok(layout), Ok(brush)) = (self.layout(words, font, 100000.0), self.brush(&ink.into())) {
-            unsafe { self.dc.DrawTextLayout(Vector2::new(x, y), &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
+        if let (Ok(words), Ok(brush)) = (self.layout(words, font, 100000.0, None), self.brush(&ink.into())) {
+            unsafe { self.dc.DrawTextLayout(Vector2::new(x, y), &words.layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
         }
     }
 
@@ -481,13 +551,41 @@ impl Painter {
 
     /// Draws a part of a picture. The part is in the picture's own pixels. Without `is_soft` you see square pixels.
     pub fn part(&self, picture: &Picture, from: Rect, to: Rect, is_soft: bool) {
-        let how = if is_soft { D2D1_INTERPOLATION_MODE_LINEAR } else { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
+        let how = match is_soft {
+            // The fast way skips pixels, and then small letters fall apart.
+            true if to.w * self.scale < from.w * 0.8 => D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            true => D2D1_INTERPOLATION_MODE_LINEAR,
+            false => D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+        };
         unsafe { self.dc.DrawBitmap(picture, Some(&to.native()), 1.0, how, Some(&from.native()), None) };
     }
 
     /// For pictures that already have about the right size.
     pub fn picture(&self, picture: &Picture, area: Rect, opacity: f32) {
         unsafe { self.dc.DrawBitmap(picture, Some(&area.native()), opacity, D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
+    }
+
+    /// The same, with rounded corners. The picture has to fill the whole box.
+    pub fn rounded_part(&self, picture: &Picture, from: Rect, to: Rect, corner: f32, opacity: f32) {
+        let (x, y) = (to.w / from.w, to.h / from.h);
+        let place = Matrix3x2 { m11: x, m12: 0.0, m21: 0.0, m22: y, m31: to.x - from.x * x, m32: to.y - from.y * y };
+        if let Ok(brush) = self.picture_brush(picture, D2D1_EXTEND_MODE_CLAMP, place, opacity) {
+            unsafe { self.dc.FillRoundedRectangle(&Self::rounded(to, corner), &brush) };
+        }
+    }
+
+    /// Covers a box with copies of a picture, each as big as it really is.
+    pub fn tiles(&self, picture: &Picture, area: Rect) {
+        let size = 1.0 / self.scale;
+        let place = Matrix3x2 { m11: size, m12: 0.0, m21: 0.0, m22: size, m31: 0.0, m32: 0.0 };
+        if let Ok(brush) = self.picture_brush(picture, D2D1_EXTEND_MODE_WRAP, place, 1.0) {
+            unsafe { self.dc.FillRectangle(&area.native(), &brush) };
+        }
+    }
+
+    fn picture_brush(&self, picture: &Picture, outside: D2D1_EXTEND_MODE, transform: Matrix3x2, opacity: f32) -> Result<ID2D1BitmapBrush1> {
+        let how = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: outside, extendModeY: outside, interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR };
+        unsafe { self.dc.CreateBitmapBrush(picture, Some(&how), Some(&D2D1_BRUSH_PROPERTIES { opacity, transform })) }
     }
 
     /// Reads a png or jpg, no bigger than it has to be.
@@ -542,9 +640,7 @@ impl Painter {
 
     /// Makes a picture once, and keeps it for as long as it's in every frame.
     pub fn keep(&self, name: impl Hash, make: impl FnOnce() -> Result<Picture>) -> Option<Picture> {
-        let mut hash = DefaultHasher::new();
-        name.hash(&mut hash);
-        let (key, frame) = (hash.finish(), self.frame.get());
+        let (key, frame) = (hash_of(name), self.frame.get());
         if let Some((picture, used)) = self.kept.borrow_mut().get_mut(&key) {
             *used = frame;
             return Some(picture.clone());
@@ -558,6 +654,8 @@ impl Painter {
         let now = self.frame.get().wrapping_add(1);
         self.frame.set(now);
         self.kept.borrow_mut().retain(|_, (_, used)| now.wrapping_sub(*used) <= 2);
+        self.words.borrow_mut().retain(|_, (_, used)| now.wrapping_sub(*used) <= 2);
+        self.mixes.borrow_mut().retain(|_, (_, used)| now.wrapping_sub(*used) <= 2);
     }
 
     /// Draws a picture out of focus.

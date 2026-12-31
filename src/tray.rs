@@ -2,7 +2,7 @@
 //! Its window is never shown, but Windows sends it all the news that isn't for one window.
 
 use crate::{
-    app::{self, DONE, KEYS, SOON, THUMB},
+    app::{self, DONE, KEYS, REST, SOON, THUMB},
     hook::RECORDED,
 };
 use std::cell::Cell;
@@ -142,6 +142,7 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
             WM_HOTKEY => app.shortcut_pressed(w.0 as i32),
             WM_TIMER if w.0 == SOON => app.time_is_up(),
             WM_TIMER if w.0 == KEYS => app.listen_if_let_go(),
+            WM_TIMER if w.0 == REST => app.rest(),
             RECORDED => app.main().press(w.0 as u16, l.0 as u8),
             DONE => app.hear_results(),
             THUMB => app.main().tell(THUMB, 0, 0),

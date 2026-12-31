@@ -2,7 +2,7 @@
 
 use super::{
     BLUE, VIOLET, dark_layer, fill_with, light, logo, uses_glass,
-    viewer::{Asked, Viewer},
+    viewer::{Asked, From, Viewer},
 };
 use crate::{
     app::{Failed, REFRESH, Shared, THUMB, Wish},
@@ -114,9 +114,9 @@ impl MainView {
     }
 
     /// Shows one screenshot, as big as possible.
-    fn view(&mut self, path: PathBuf) {
+    fn view(&mut self, path: PathBuf, came: From) {
         self.thumbs.want(path.clone(), REAL_SIZE);
-        self.viewer = Some(Viewer::new(path));
+        self.viewer = Some(Viewer::new(path, came));
         self.note = None;
     }
 
@@ -137,8 +137,9 @@ impl MainView {
         match asked {
             Asked::Back => self.viewer = None,
             Asked::Previous | Asked::Next => {
-                if let Some(path) = if asked == Asked::Next { next } else { previous } {
-                    self.view(path);
+                let (path, side) = if asked == Asked::Next { (next, 1.0) } else { (previous, -1.0) };
+                if let Some(path) = path {
+                    self.view(path, From::Side(side));
                 }
             }
             Asked::Copy => self.copy(&path),
@@ -149,7 +150,7 @@ impl MainView {
                     let note = self.note.take();
                     self.viewer = None;
                     if let Some(path) = next.or(previous) {
-                        self.view(path);
+                        self.view(path, From::Side(0.0));
                     }
                     self.note = note;
                 }
@@ -188,15 +189,17 @@ impl MainView {
     fn draw_gallery(&mut self, ui: &mut Ui, area: Rect) {
         const GAP: f32 = 12.0;
         ui.heading("Recent", if self.items.is_empty() { "" } else { "Click one to open it" }, area.x, area.y, area.w);
-        let view = rect(area.x - 6.0, area.y + 28.0, area.w + 12.0, area.h - 28.0 + 12.0);
+        // A little bigger on every side, so there's room for the light around a picture
+        const ROOM: f32 = 12.0;
+        let view = rect(area.x - ROOM, area.y + 31.0 - ROOM, area.w + 2.0 * ROOM, area.h - 31.0 + 2.0 * ROOM);
         if self.items.is_empty() {
-            return self.draw_nothing_yet(ui, rect(area.x, view.y + 3.0, area.w, view.h - 15.0));
+            return self.draw_nothing_yet(ui, view.inset(ROOM));
         }
         let columns = ((area.w + GAP) / (190.0 + GAP)).floor().max(2.0);
         let wide = (area.w - GAP * (columns - 1.0)) / columns;
         let tall = (wide * 0.64).round();
         let rows = (self.items.len() as f32 / columns).ceil();
-        let most = (rows * (tall + GAP) - GAP + 6.0 - (view.h - 12.0)).max(0.0);
+        let most = (rows * (tall + GAP) - GAP + 2.0 * ROOM - view.h).max(0.0);
         if let Some(Event::Wheel(turns)) = ui.event()
             && view.has(ui.mouse())
         {
@@ -204,19 +207,25 @@ impl MainView {
         }
         self.gallery_scroll = self.gallery_scroll.clamp(0.0, most);
         let down = ui.glide(id("gallery"), self.gallery_scroll, 24.0);
-        let places: Vec<Rect> = (0..self.items.len())
-            .map(|i| rect(area.x + (i as f32 % columns) * (wide + GAP), view.y + 3.0 - down + (i as f32 / columns).floor() * (tall + GAP), wide, tall))
-            .collect();
+        let place = |column: f32, row: f32| rect(area.x + column * (wide + GAP), view.y + ROOM - down + row * (tall + GAP), wide, tall);
         ui.inside(view, |ui| {
-            for (i, place) in places.into_iter().enumerate() {
-                if place.bottom() > view.y - tall && place.y < view.bottom() + tall && !self.draw_picture(ui, i, place) {
+            for i in 0..self.items.len() {
+                let (column, row) = (i as f32 % columns, (i as f32 / columns).floor());
+                let goal = place(column, row);
+                if goal.bottom() < view.y - tall || goal.y > view.bottom() + tall {
+                    continue;
+                }
+                // When one is added or deleted, the others move over. Only in their own row, or they'd fly across each other.
+                let me = id(&self.items[i].path.to_string_lossy()) ^ ((row as u64 + 1) << 8);
+                let now = place(ui.glide(me, column, 16.0), row);
+                if !self.draw_picture(ui, i, now) {
                     break; // the list has changed
                 }
             }
         });
         if most > 0.0 {
             let part = view.h / (view.h + most);
-            let bar = rect(view.right() + 1.0, view.y + down / most * view.h * (1.0 - part), 3.0, view.h * part);
+            let bar = rect(view.right() - 3.0, view.y + down / most * view.h * (1.0 - part), 3.0, view.h * part);
             ui.paint.fill(bar, 1.5, white(0.28));
         }
     }
@@ -248,6 +257,10 @@ impl MainView {
         let touch = ui.touch(me, if is_on_button { rect(0.0, 0.0, 0.0, 0.0) } else { area }, Pointer::Hand);
         ui.describe(me, Role::Button, &format!("Screenshot, {label}"), area, String::new(), false);
 
+        let over = ui.glide(me ^ 2, is_near as u8 as f32, 18.0);
+        if over > 0.0 {
+            ui.paint.glow(area, 10.0, 12.0, &ACCENT, 0.42 * over);
+        }
         ui.paint.fill(area, 10.0, black(0.3));
         let size = ((area.w * ui.paint.scale).ceil() as u32, (area.h * ui.paint.scale).ceil() as u32);
         match self.pictures.get(&key) {
@@ -259,18 +272,17 @@ impl MainView {
             Some(Thumb::Broken) => ui.paint.text("Can't be opened", area, NORMAL, Align::Center, SOFT),
             Some(Thumb::Ready(pixels)) => {
                 if let Some(picture) = ui.paint.keep((&key, "small"), || ui.paint.picture_of(pixels)) {
-                    fill_with(ui.paint, &picture, area, 10.0);
+                    fill_with(ui.paint, &picture, area, 10.0, 1.0 + 0.05 * over, ui.appear(me ^ 64, 12.0));
                 }
             }
         }
         let low = rect(area.x, area.bottom() - 44.0, area.w, 44.0);
-        ui.paint.inside(area, 10.0, 1.0, || ui.paint.fill(low, 0.0, Ink::down(low, &[(0.0, black(0.0)), (1.0, black(0.72))])));
+        ui.paint.fill(area, 10.0, Ink::down(low, &[(0.0, black(0.0)), (0.5, black(0.42)), (1.0, black(0.72))]));
         ui.paint.text(&label, rect(area.x + 11.0, area.bottom() - 26.0, area.w - 20.0, 18.0), Font::semibold(12.0), Align::Left, TEXT);
         ui.paint.outline(area, 10.0, 1.0, white(0.13));
 
-        let over = ui.glide(me ^ 2, is_near as u8 as f32, 22.0);
         if over > 0.0 {
-            ui.paint.outline(area.inset(-2.0), 12.0, 2.0, Ink::corner_to_corner(area, &ACCENT.map(|(at, c)| (at, c.with(over)))));
+            ui.paint.outline(area.inset(-1.0), 11.0, 2.0, Ink::corner_to_corner(area, &ACCENT.map(|(at, c)| (at, c.with(over)))));
             for (n, (_, icon)) in buttons.iter().enumerate() {
                 let button = place(n);
                 let is_over = touches[n].is_over;
@@ -285,7 +297,7 @@ impl MainView {
 
         let path = key.0;
         if touch.is_clicked {
-            self.view(path.clone());
+            self.view(path.clone(), From::Small(area));
             ui.focus(0);
             ui.again();
         } else if ui.key(me) == Some(Key::Delete) {
@@ -464,7 +476,7 @@ impl MainView {
 
         let is_recording = self.recording == Some(number);
         let has_failed = self.failed.get()[number] && !is_recording;
-        ui.paint.fill(area, 6.0, if touch.is_over { CONTROL_OVER } else { CONTROL });
+        ui.surface(me, area, 6.0, &touch);
         if is_recording {
             ui.paint.outline(area, 6.0, 1.5, Ink::corner_to_corner(area, &ACCENT));
         } else if has_failed {
@@ -554,7 +566,7 @@ impl View for MainView {
         self.look_again();
         let to_view = self.to_view.take();
         if let Some(path) = to_view {
-            self.view(path);
+            self.view(path, From::Side(0.0));
         }
     }
 

@@ -38,6 +38,25 @@ pub fn uses_glass(settings: &Settings) -> bool {
 pub fn dark_layer(ui: &Ui, settings: &Settings) {
     let thickness = if uses_glass(settings) { 0.97 - settings.transparency / 100.0 * 0.52 } else { 1.0 };
     ui.paint.fill(rect(0.0, 0.0, ui.width, ui.height), 0.0, DARK.with(thickness as f32));
+    grain(ui);
+}
+
+/// Dots you can hardly see, a little different from each other. Without them, soft light turns into rings.
+pub fn grain(ui: &Ui) {
+    const SIDE: u32 = 128;
+    let make = || {
+        let mut chance = 0x9E3779B9u32;
+        let dots = (0..SIDE * SIDE).flat_map(|_| {
+            chance ^= chance << 13;
+            chance ^= chance >> 17;
+            chance ^= chance << 5;
+            [(chance % 6) as u8; 4]
+        });
+        ui.paint.picture_of(&Pixels { width: SIDE, height: SIDE, bytes: dots.collect() })
+    };
+    if let Some(dots) = ui.paint.keep("grain", make) {
+        ui.paint.tiles(&dots, rect(0.0, 0.0, ui.width, ui.height));
+    }
 }
 
 /// A soft round light.
@@ -53,13 +72,18 @@ pub fn light(paint: &Painter, area: Rect, color: Color, strength: f32) {
 }
 
 /// Fills a box with a picture, and cuts off what's too much. A small picture stays small, in the middle.
-pub fn fill_with(paint: &Painter, picture: &Picture, area: Rect, corner: f32) {
+/// `closer` makes it bigger in the same box, and `opacity` is for fading it in.
+pub fn fill_with(paint: &Painter, picture: &Picture, area: Rect, corner: f32, closer: f32, opacity: f32) {
     let size = unsafe { picture.GetPixelSize() };
     let (w, h) = (size.width as f32, size.height as f32);
-    let scale = (area.w * paint.scale / w).max(area.h * paint.scale / h).min(1.0);
+    let scale = (area.w * paint.scale / w).max(area.h * paint.scale / h).min(1.0) * closer;
     let (wide, tall) = ((area.w * paint.scale / scale).min(w), (area.h * paint.scale / scale).min(h));
     let from = rect((w - wide) / 2.0, (h - tall) / 2.0, wide, tall);
     let (wide, tall) = (wide * scale / paint.scale, tall * scale / paint.scale);
     let to = rect(area.x + (area.w - wide) / 2.0, area.y + (area.h - tall) / 2.0, wide, tall);
-    paint.inside(area, corner, 1.0, || paint.part(picture, from, to, true));
+    if (to.w - area.w).abs() < 0.01 && (to.h - area.h).abs() < 0.01 {
+        paint.rounded_part(picture, from, area, corner, opacity);
+    } else {
+        paint.inside(area, corner, opacity, || paint.part(picture, from, to, true));
+    }
 }
